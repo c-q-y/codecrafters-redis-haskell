@@ -4,7 +4,7 @@
 
 module Main (main) where
 
-import Network.Simple.TCP (HostPreference (HostAny), closeSock, serve)
+import Network.Simple.TCP (HostPreference (HostAny), closeSock, send, serve)
 import System.IO (BufferMode (NoBuffering), hPutStrLn, hSetBuffering, stderr, stdout)
 
 main :: IO ()
@@ -21,4 +21,5 @@ main = do
   putStrLn $ "Redis server listening on port " ++ port
   serve HostAny port $ \(socket, address) -> do
     putStrLn $ "successfully connected client: " ++ show address
+    send socket "+PONG\r\n"
     closeSock socket

@@ -18,6 +18,8 @@ dependencies:
   - parser-combinators
   - parsec
   - attoparsec
+  - directory
+  - filepath
 
 executables:
   codecrafters-redis-exe:
