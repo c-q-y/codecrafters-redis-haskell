@@ -5,12 +5,14 @@
 
 module Main (main) where
 
-import Control.Concurrent (forkFinally)
+import Control.Concurrent (MVar, forkFinally, modifyMVar_, newMVar, readMVar)
 import Control.Monad (forever)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as B8
 import Data.Char (toUpper)
+import Data.Map (Map)
+import qualified Data.Map.Strict as M
 import Network.Simple.TCP (recv, send)
 import Network.Socket
   ( Family (AF_INET),
@@ -30,6 +32,8 @@ import Network.Socket
     withSocketsDo,
   )
 import System.IO (BufferMode (NoBuffering), hPutStrLn, hSetBuffering, stderr, stdout)
+
+type Store = Map ByteString ByteString
 
 data ParseResult a
   = NeedMore
@@ -80,7 +84,7 @@ parseN n rest acc =
     Ok v rest' -> parseN (n - 1) rest' (v : acc)
 
 encodeError :: ByteString -> ByteString
-encodeError err = "-ERR Protocol error: " <> err <> "\r\n"
+encodeError err = "-ERR " <> err <> "\r\n"
 
 encodeBulk :: ByteString -> ByteString
 encodeBulk b = "$" <> B8.pack (show $ B.length b) <> "\r\n" <> b <> "\r\n"
@@ -90,35 +94,46 @@ line bs =
   let (h, t) = B.breakSubstring "\r\n" bs
    in if B.null t then Nothing else Just (h, B.drop 2 t)
 
-handle :: [ByteString] -> ByteString
-handle [name, arg]
-  | B8.map toUpper name == "ECHO" = encodeBulk arg
-handle [name]
-  | B8.map toUpper name == "PING" = "+PONG\r\n"
-handle _ = encodeError "ERR wrong number of arguments"
+handle :: MVar Store -> [ByteString] -> IO ByteString
+handle mv [name, arg]
+  | B8.map toUpper name == "ECHO" = pure $ encodeBulk arg
+  | B8.map toUpper name == "GET" = do
+      store <- readMVar mv
+      let v = M.lookup arg store
+      case v of
+        Nothing -> pure "$-1\r\n"
+        Just v -> pure $ encodeBulk v
+handle mv [name, arg1, arg2]
+  | B8.map toUpper name == "SET" = do
+      modifyMVar_ mv (return . M.insert arg1 arg2)
+      return "+OK\r\n"
+handle mv [name]
+  | B8.map toUpper name == "PING" = pure "+PONG\r\n"
+handle _ _ = pure $ encodeError "ERR wrong number of arguments"
 
-clientLoop :: Socket -> IO ()
-clientLoop sock = readMore B.empty
+clientLoop :: MVar Store -> Socket -> IO ()
+clientLoop mv sock = readMore B.empty
   where
     readMore :: ByteString -> IO ()
     readMore buf = do
       m <- recv sock 1024
       case m of
         Nothing -> pure ()
-        Just chunck -> drain (buf <> chunck)
+        Just chunck -> drain mv (buf <> chunck)
 
-    drain :: ByteString -> IO ()
-    drain buf = case parseCommand buf of
+    drain :: MVar Store -> ByteString -> IO ()
+    drain mv buf = case parseCommand buf of
       NeedMore -> readMore buf
       Bad err -> send sock (encodeError err)
       Ok cmd rest -> do
-        send sock (handle cmd)
-        drain rest
+        res <- handle mv cmd
+        send sock res
+        drain mv rest
 
-handleClient :: Socket -> SockAddr -> IO ()
-handleClient socket address = do
+handleClient :: MVar Store -> Socket -> SockAddr -> IO ()
+handleClient mv socket address = do
   putStrLn $ "successfully connected client: " ++ show address
-  clientLoop socket
+  clientLoop mv socket
 
 main :: IO ()
 main = do
@@ -136,7 +151,9 @@ main = do
     setSocketOption lsock ReuseAddr 1
     bind lsock (SockAddrInet port (tupleToHostAddress (0, 0, 0, 0)))
     listen lsock 128
+    let initialStore = M.empty :: Store
+    mv <- newMVar initialStore
     forever do
       (conn, peer) <- accept lsock
-      _ <- forkFinally (handleClient conn peer) (\_ -> close conn)
+      _ <- forkFinally (handleClient mv conn peer) (\_ -> close conn)
       pure ()
