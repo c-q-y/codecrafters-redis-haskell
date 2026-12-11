@@ -1,4 +1,5 @@
 {-# LANGUAGE BlockArguments #-}
+{-# LANGUAGE InstanceSigs #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# OPTIONS_GHC -Wno-unused-top-binds #-}
 
@@ -6,11 +7,15 @@ module Main (main) where
 
 import Control.Concurrent (forkFinally)
 import Control.Monad (forever)
-import Network.Simple.TCP (HostPreference (HostAny), closeSock, recv, send, serve)
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as B
+import qualified Data.ByteString.Char8 as B8
+import Data.Char (toUpper)
+import Network.Simple.TCP (recv, send)
 import Network.Socket
   ( Family (AF_INET),
     PortNumber,
-    SockAddr (..),
+    SockAddr (SockAddrInet),
     Socket,
     SocketOption (ReuseAddr),
     SocketType (Stream),
@@ -26,6 +31,95 @@ import Network.Socket
   )
 import System.IO (BufferMode (NoBuffering), hPutStrLn, hSetBuffering, stderr, stdout)
 
+data ParseResult a
+  = NeedMore
+  | Bad ByteString
+  | Ok a ByteString
+  deriving (Show, Eq)
+
+parseBulk :: ByteString -> ParseResult ByteString
+parseBulk bs = case B8.uncons bs of
+  Just ('$', rest) ->
+    case line rest of
+      Nothing -> NeedMore
+      Just (lenStr, r1) ->
+        case B8.readInt lenStr of
+          Nothing -> Bad "bad bulk length"
+          Just (n, trailing)
+            | not (B.null trailing) -> Bad "trailing bytes after length"
+            | n < 0 -> Bad "null bulk not allowed in a command"
+            | B.length r1 < n + 2 -> NeedMore
+            | otherwise ->
+                let (payload, after) = B.splitAt n r1
+                 in if B.take 2 after == "\r\n"
+                      then Ok payload (B.drop 2 after)
+                      else Bad "missing CRLF after bulk payload"
+  _ -> Bad "expected bulk string"
+
+parseCommand :: ByteString -> ParseResult [ByteString]
+parseCommand bs = case B8.uncons bs of
+  Nothing -> NeedMore
+  Just ('*', rest) ->
+    case line rest of
+      Nothing -> NeedMore
+      Just (countStr, r1) ->
+        case B8.readInt countStr of
+          Nothing -> Bad "bad array length"
+          Just (n, trailing)
+            | not (B.null trailing) -> Bad "trailing bytes after array length"
+            | n < 0 -> Bad "null array not allowed in a command"
+            | otherwise -> parseN n r1 []
+  Just _ -> Bad "expected array"
+
+parseN :: Int -> ByteString -> [ByteString] -> ParseResult [ByteString]
+parseN 0 rest acc = Ok (reverse acc) rest
+parseN n rest acc =
+  case parseBulk rest of
+    NeedMore -> NeedMore
+    Bad e -> Bad e
+    Ok v rest' -> parseN (n - 1) rest' (v : acc)
+
+encodeError :: ByteString -> ByteString
+encodeError err = "-ERR Protocol error: " <> err <> "\r\n"
+
+encodeBulk :: ByteString -> ByteString
+encodeBulk b = "$" <> B8.pack (show $ B.length b) <> "\r\n" <> b <> "\r\n"
+
+line :: ByteString -> Maybe (ByteString, ByteString)
+line bs =
+  let (h, t) = B.breakSubstring "\r\n" bs
+   in if B.null t then Nothing else Just (h, B.drop 2 t)
+
+handle :: [ByteString] -> ByteString
+handle [name, arg]
+  | B8.map toUpper name == "ECHO" = encodeBulk arg
+handle [name]
+  | B8.map toUpper name == "PING" = "+PONG\r\n"
+handle _ = encodeError "ERR wrong number of arguments"
+
+clientLoop :: Socket -> IO ()
+clientLoop sock = readMore B.empty
+  where
+    readMore :: ByteString -> IO ()
+    readMore buf = do
+      m <- recv sock 1024
+      case m of
+        Nothing -> pure ()
+        Just chunck -> drain (buf <> chunck)
+
+    drain :: ByteString -> IO ()
+    drain buf = case parseCommand buf of
+      NeedMore -> readMore buf
+      Bad err -> send sock (encodeError err)
+      Ok cmd rest -> do
+        send sock (handle cmd)
+        drain rest
+
+handleClient :: Socket -> SockAddr -> IO ()
+handleClient socket address = do
+  putStrLn $ "successfully connected client: " ++ show address
+  clientLoop socket
+
 main :: IO ()
 main = do
   -- Disable output buffering
@@ -35,7 +129,6 @@ main = do
   -- You can use print statements as follows for debugging, they'll be visible when running tests.
   hPutStrLn stderr "Logs from your program will appear here"
 
-  -- Uncomment the code below to pass the first stage stage 1
   let port = 6379 :: PortNumber
   putStrLn $ "Redis server listening on port " ++ show port
   withSocketsDo $ do
@@ -47,17 +140,3 @@ main = do
       (conn, peer) <- accept lsock
       _ <- forkFinally (handleClient conn peer) (\_ -> close conn)
       pure ()
-  where
-    handleClient :: Socket -> SockAddr -> IO ()
-    handleClient socket address = do
-      putStrLn $ "successfully connected client: " ++ show address
-      loop socket
-      where
-        loop :: Socket -> IO ()
-        loop socket = do
-          msg <- recv socket 1024
-          case msg of
-            Just _ -> do
-              send socket "+PONG\r\n"
-              loop socket
-            Nothing -> return ()
